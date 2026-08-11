@@ -1,0 +1,45 @@
+# Method Vault — ownership and required review.
+# Derived from docs/11-integrated-plan.md §11.
+#
+# Replace the placeholder handles below with real GitHub usernames or
+# @solution22/<team> teams before enabling branch protection. Until then this
+# file documents intent; GitHub silently ignores unresolvable owners, so it is
+# NOT enforcing anything yet.
+#
+# Rules that matter:
+#   - Security may not be the sole approver of its own cryptographic work
+#     (CLAUDE.md §70, docs/01 principle 12).
+#   - Only the Lead merges to main.
+#   - packages/contracts is the only three-way-owned path and the only real
+#     collision point. Freeze it before parallel work; change it only in PRs
+#     that touch nothing else.
+
+*                                          @lead
+
+/packages/crypto/**                        @security @qa
+/packages/crypto/vectors/**                @security @qa
+/packages/policy/**                        @backend @security
+/packages/contracts/**                     @backend @frontend @security
+/packages/db/migrations/**                 @backend @security @qa
+/packages/db/src/classification.ts         @security @backend @qa
+
+/apps/api/**                               @backend
+/apps/api/src/authz/**                     @backend @security
+/apps/api/src/audit/**                     @backend @security @qa
+
+/apps/method-web/**                        @frontend
+/apps/method-web/src/crypto-adapter/**     @frontend @security
+/apps/method-web/src/secret-*/**           @frontend @security
+/apps/portal/**                            @frontend @security
+
+/tests/**                                  @qa
+/tests/authz-matrix/**                     @qa @backend
+/tests/abuse/**                            @qa @security
+/.github/workflows/**                      @qa @lead
+/scripts/ci/**                             @qa
+
+/docs/decisions/**                         @lead
+/package.json                              @lead
+/package-lock.json                         @lead
+/tsconfig.base.json                        @lead
+/.nvmrc                                    @lead
