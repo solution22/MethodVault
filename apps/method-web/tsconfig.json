@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json.schemastore.org/tsconfig",
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    // Everything strict is inherited from tsconfig.base.json and is NOT restated here:
+    // strict, noUncheckedIndexedAccess, exactOptionalPropertyTypes, noImplicitOverride,
+    // noFallthroughCasesInSwitch, noPropertyAccessFromIndexSignature, verbatimModuleSyntax,
+    // isolatedModules, forceConsistentCasingInFileNames. Do not duplicate them.
+    //
+    // Only browser/bundler-specific settings are overridden below.
+
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx",
+    "types": ["vite/client"],
+
+    // Vite owns emit. `composite`/`declaration` from the base are incompatible with noEmit and
+    // are meaningless for an application (nothing imports this package).
+    "noEmit": true,
+    "composite": false,
+    "declaration": false,
+    "declarationMap": false,
+    "sourceMap": false,
+
+    "allowImportingTsExtensions": false,
+    "resolveJsonModule": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["./src/*"]
+    }
+  },
+  "include": ["src", "security-headers.ts"],
+  "exclude": ["node_modules", "dist"],
+  "references": [{ "path": "./tsconfig.node.json" }]
+}

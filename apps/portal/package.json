@@ -1,0 +1,18 @@
+{
+  "name": "@mv/portal",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Method Vault client portal — PLACEHOLDER. Reserves the second origin (portal.methodvault.<domain>). Not built in Slice 1.",
+  "license": "UNLICENSED",
+  "type": "module",
+  "scripts": {
+    "build": "node -e \"console.error('@mv/portal is a placeholder. Nothing to build. See README.md.')\""
+  },
+  "//": [
+    "Deliberately has no dependencies and no source. This package exists so the workspace, the",
+    "CODEOWNERS entry and the second origin are all reserved from Slice 1 — plan §8: 'The origin",
+    "must be reserved and cookies made host-only (never Domain) from Slice 1; retrofitting origins",
+    "after cookies exist is usually done wrong.'",
+    "Do not add code here without reading README.md first."
+  ]
+}

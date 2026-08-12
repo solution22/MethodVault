@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="Method Vault">
+  <rect width="32" height="32" rx="7" fill="#0B0F1A"/>
+  <path d="M16 5.5 25 9v7.2c0 5.4-3.6 9.4-9 10.8-5.4-1.4-9-5.4-9-10.8V9l9-3.5Z" fill="none" stroke="#A594FF" stroke-width="2" stroke-linejoin="round"/>
+  <circle cx="16" cy="15" r="2.6" fill="#A594FF"/>
+  <path d="M16 17.4v3.4" stroke="#A594FF" stroke-width="2" stroke-linecap="round"/>
+</svg>

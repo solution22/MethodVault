@@ -1,0 +1,147 @@
+/*
+ * Method Vault — design tokens.
+ *
+ * Derived from the seven mockups in docs/sample screens/ and docs/12-ui-reference.md §2.
+ * Tailwind v4 CSS-first configuration: every custom property declared inside @theme becomes a
+ * real utility (bg-canvas, text-fg-muted, border-hairline, …). There is no tailwind.config.js
+ * and there is no CSS-in-JS runtime, which is what lets style-src stay 'self'.
+ *
+ * ============================================================================================
+ * CONTRAST CORRECTIONS AGAINST THE MOCKUPS
+ * ============================================================================================
+ * docs/12 §2 already flags this: "a dark theme does not remove the contrast obligation … several
+ * of the mockup's status pills will need their foreground lightened to pass". Five colours in the
+ * mockups fail WCAG 2.2 AA 1.4.3 (4.5:1 for text). All five are corrected here, and both the
+ * mockup value and the corrected value are recorded so the deviation is reviewable rather than
+ * silently "designed away".
+ *
+ * Ratios below are computed against the surface each token is actually used on:
+ *   canvas  #0B0F1A   relative luminance 0.00492
+ *   surface #141A28   relative luminance 0.01089
+ *   tinted status pill = 15% of the status solid composited over #141A28
+ *
+ *  #  Mockup value          Used as                       Measured   Replacement          Measured
+ *  1  #7C5CFF               accent text / links on card    3.90:1  → --color-accent-text   6.71:1
+ *  2  #FFFFFF on #7C5CFF    primary button label           4.42:1  → fill #6E4BF0          5.38:1
+ *  3  #EF4444               "Restricted" / "High sensitivity"
+ *                           pill text on a red-tinted fill 3.96:1  → --color-danger-fg     5.37:1
+ *  4  #6B7688-class grey    secondary/caption body text    3.65:1  → --color-fg-muted      5.39:1
+ *  5  #1F2937               border on interactive controls 1.16:1  → --color-border-strong 3.23:1
+ *                           (SC 1.4.11 needs 3:1 for control boundaries; the 1.16:1 hairline is
+ *                            retained but is decorative-only and never the sole boundary of a
+ *                            focusable control)
+ *
+ * Green (#22C55E → #4ADE80, 7.67:1 on the tinted pill) and amber (#F59E0B → #FBBF24, 7.85:1)
+ * already passed at their mockup values on the flat card, but not everywhere the mockups place
+ * them; they are lifted one step for consistency so a designer cannot pick the failing member of
+ * the pair by accident.
+ *
+ * A status is NEVER communicated by colour alone (docs/07, docs/12 §2). Every token below has a
+ * mandatory icon + text partner in <StatusBadge>; the colour is redundant reinforcement.
+ */
+
+@theme {
+  /* ---------------------------------------------------------------------------------------
+   * Surfaces — mockup: near-black canvas, raised card, hairline border
+   * ------------------------------------------------------------------------------------ */
+  --color-canvas: #0b0f1a;          /* page background, sidebar rail */
+  --color-canvas-sunken: #080b14;   /* table header strip, inset wells */
+  --color-surface: #141a28;         /* raised card */
+  --color-surface-raised: #1b2233;  /* right-hand drawer, popover, menu */
+  --color-surface-hover: #1e2637;   /* row hover, ghost button hover */
+  --color-surface-selected: #221c3d;/* selected row / active nav — violet-tinted */
+
+  --color-hairline: #1f2937;        /* decorative separators ONLY — 1.16:1, never a control edge */
+  --color-border: #2a3446;          /* default card and table border */
+  --color-border-strong: #616d80;   /* correction 5 — 3.23:1, required on input/checkbox/switch */
+
+  /* ---------------------------------------------------------------------------------------
+   * Foreground
+   * ------------------------------------------------------------------------------------ */
+  --color-fg: #e6eaf2;              /* 15.6:1 on canvas */
+  --color-fg-secondary: #9aa5b8;    /* 6.83:1 on surface */
+  --color-fg-muted: #8592a6;        /* correction 4 — 5.39:1 on surface */
+  --color-fg-disabled: #6b7688;     /* 3.65:1 — DISABLED CONTROLS ONLY (SC 1.4.3 exempts them) */
+  --color-fg-inverse: #0b0f1a;
+
+  /* ---------------------------------------------------------------------------------------
+   * Accent — violet/indigo (~#7C5CFF in the mockups)
+   * ------------------------------------------------------------------------------------ */
+  --color-accent: #7c5cff;          /* BRAND FILL AND NON-TEXT ONLY: progress arcs, active bar,
+                                       focus glow, chart marks. Not legible as body text. */
+  --color-accent-strong: #6e4bf0;   /* correction 2 — primary button fill, white label 5.38:1 */
+  --color-accent-hover: #8a6dff;
+  --color-accent-text: #a594ff;     /* correction 1 — links, active nav label, accent captions */
+  --color-accent-soft: #221c3d;     /* 15% accent over surface — chip and selected-row fill */
+  --color-accent-ring: #a594ff;     /* focus ring, 6.71:1 — comfortably over the 3:1 for SC 1.4.11 */
+
+  /* ---------------------------------------------------------------------------------------
+   * Status — green healthy, amber needs-review, red high-risk, grey neutral (docs/12 §2)
+   * Each triple is (solid = non-text marks) / (fg = text+icon on the tinted pill) / (bg = pill).
+   * ------------------------------------------------------------------------------------ */
+  --color-success: #22c55e;
+  --color-success-fg: #4ade80;      /* 7.67:1 on --color-success-bg, 9.89:1 on surface */
+  --color-success-bg: #163430;
+  --color-success-border: #1f6b4a;
+
+  --color-warning: #f59e0b;
+  --color-warning-fg: #fbbf24;      /* 7.85:1 on --color-warning-bg */
+  --color-warning-bg: #362e24;
+  --color-warning-border: #7a5a1a;
+
+  --color-danger: #ef4444;
+  --color-danger-fg: #f87171;       /* correction 3 — 5.37:1 on --color-danger-bg */
+  --color-danger-bg: #35202c;
+  --color-danger-border: #7f2f36;
+
+  --color-neutral: #64748b;
+  --color-neutral-fg: #9aa5b8;      /* 6.27:1 on --color-neutral-bg */
+  --color-neutral-bg: #1b2233;
+  --color-neutral-border: #33405a;
+
+  --color-info-fg: #a594ff;
+  --color-info-bg: #221c3d;
+  --color-info-border: #4b3f7a;
+
+  /* ---------------------------------------------------------------------------------------
+   * Typography — geometric sans (mockups read as Inter).
+   *
+   * font-src is 'self', so a web font must be self-hosted and version-pinned; until that asset
+   * exists the stack falls through to the system UI face. No Google Fonts, no third-party CDN,
+   * ever — it would be a new origin in connect-src/font-src and a per-page-load trust decision.
+   * ------------------------------------------------------------------------------------ */
+  --font-sans: 'Inter var', 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto,
+    'Helvetica Neue', Arial, sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace;
+
+  --text-page-title: 1.875rem;      /* 30px — mockup page heading */
+  --text-page-title--line-height: 2.25rem;
+  --text-section: 0.9375rem;        /* 15px semibold — card title */
+  --text-section--line-height: 1.375rem;
+  --text-body: 0.875rem;            /* 14px */
+  --text-body--line-height: 1.375rem;
+  --text-compact: 0.8125rem;        /* 13px — dense table cells */
+  --text-compact--line-height: 1.25rem;
+  --text-label: 0.75rem;            /* 12px — column headers, metadata labels */
+  --text-label--line-height: 1rem;
+
+  /* ---------------------------------------------------------------------------------------
+   * Layout — 240px sidebar, fluid main, 320–360px drawer (docs/12 §2)
+   * ------------------------------------------------------------------------------------ */
+  --spacing-sidebar: 240px;
+  --spacing-sidebar-collapsed: 68px;
+  --spacing-drawer: 360px;
+  --spacing-topbar: 64px;
+
+  /*
+   * SC 2.5.8 Target Size (Minimum) is 24×24 CSS px. docs/11 §8 raises the bar to 32px for the
+   * copy and reveal controls in dense credential rows, because those are the controls a user
+   * hits repeatedly under time pressure and a mis-hit on "reveal" is a disclosure.
+   */
+  --spacing-target-min: 24px;
+  --spacing-target-secret: 32px;
+
+  --radius-card: 12px;
+  --radius-control: 8px;
+  --radius-pill: 999px;
+}

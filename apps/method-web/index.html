@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en-AU">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+
+    <!--
+      Deliberately NOT declaring CSP in a <meta> tag.
+
+      A meta CSP cannot express frame-ancestors, sandbox or report-to, and it applies only after
+      the parser reaches it — so a script above it is unconstrained. Shipping one here would give
+      a reviewer the impression the policy is enforced when the strongest clauses are silently
+      absent. The policy is served as a response header from the edge; see security-headers.ts
+      and deploy/headers/. If the headers are missing, this app must be treated as unprotected,
+      and the CSP conformance test in CI is what tells you.
+    -->
+
+    <!--
+      No referrer, no prefetch, no preconnect, no third-party font, no analytics snippet.
+      connect-src is 'self': there is nowhere else to talk to, by decision.
+    -->
+    <meta name="referrer" content="no-referrer" />
+    <meta name="robots" content="noindex, nofollow, noarchive, noimageindex" />
+
+    <title>Method Vault</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+
+    <!--
+      No inline <script> and no inline <style> anywhere in this document. script-src 'self' and
+      style-src 'self' both forbid them, and there is no nonce server because the build is static.
+    -->
+  </head>
+  <body>
+    <div id="root"></div>
+    <noscript>
+      Method Vault decrypts your credentials on this device, which requires JavaScript. Nothing is
+      decrypted on our servers, so there is no non-JavaScript version of this application.
+    </noscript>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,154 @@
+@import 'tailwindcss';
+@import './tokens.css';
+
+/*
+ * Base layer. Everything here is a real stylesheet served from 'self'. No runtime style
+ * injection exists in this application; if you find yourself needing it, you are about to
+ * break style-src (plan §3).
+ */
+
+@layer base {
+  :root {
+    color-scheme: dark;
+    /* The mockups are dark-only. There is no light theme in the MVP; adding one later means
+       re-running the contrast table in tokens.css against the light surfaces, not flipping a
+       variable. */
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    background-color: var(--color-canvas);
+    color: var(--color-fg);
+    font-family: var(--font-sans);
+    font-size: var(--text-body);
+    line-height: var(--text-body--line-height);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  /*
+   * SC 2.4.7 Focus Visible and SC 2.4.11 Focus Not Obscured.
+   * A single, high-contrast ring on every focusable thing. The 2px offset in the canvas colour
+   * keeps the ring legible on top of both the card and the selected-row fill.
+   */
+  :focus-visible {
+    outline: 2px solid var(--color-accent-ring);
+    outline-offset: 2px;
+    border-radius: var(--radius-control);
+  }
+
+  /* Never remove the outline without replacing it. */
+  :focus:not(:focus-visible) {
+    outline: none;
+  }
+
+  /*
+   * SC 2.3.3 Animation from Interactions, and a practical concern: the 20-second reveal
+   * countdown must remain *readable* with motion off, so the ring animation degrades to a
+   * numeric-only countdown rather than disappearing.
+   */
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+
+  /* SC 1.4.12 Text Spacing — nothing may clip when a user overrides spacing. */
+  p,
+  li,
+  td,
+  th,
+  dd,
+  dt {
+    overflow-wrap: anywhere;
+  }
+
+  ::selection {
+    background: var(--color-accent-soft);
+    color: var(--color-fg);
+  }
+
+  /*
+   * Scrollbars. Cosmetic, but the default light scrollbar on a near-black canvas is the single
+   * loudest visual bug in a dark app.
+   */
+  * {
+    scrollbar-color: var(--color-border-strong) transparent;
+    scrollbar-width: thin;
+  }
+}
+
+@layer components {
+  /*
+   * Utility classes used in more than three places. Anything used once stays inline in the
+   * component as Tailwind utilities.
+   */
+
+  .mv-card {
+    background-color: var(--color-surface);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-card);
+  }
+
+  .mv-hairline {
+    border-color: var(--color-hairline);
+  }
+
+  /*
+   * The masked secret. Rendered as bullet glyphs; the element carrying them is aria-hidden
+   * (see SecretDisplay) so a screen reader never receives either the dots or the characters.
+   */
+  .mv-secret-mask {
+    font-family: var(--font-mono);
+    letter-spacing: 0.14em;
+    user-select: none;
+  }
+
+  .mv-secret-revealed {
+    font-family: var(--font-mono);
+    letter-spacing: 0.04em;
+    word-break: break-all;
+  }
+
+  /*
+   * Screen-reader-only, focusable. Used for skip links and for the D6 read-aloud surface.
+   * Deliberately NOT display:none and NOT visibility:hidden — both remove the node from the
+   * accessibility tree, which is the opposite of what is wanted.
+   */
+  .mv-sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border-width: 0;
+  }
+
+  .mv-skip-link:focus-visible {
+    position: fixed;
+    top: 12px;
+    left: 12px;
+    width: auto;
+    height: auto;
+    clip-path: none;
+    margin: 0;
+    padding: 10px 16px;
+    z-index: 100;
+    background: var(--color-surface-raised);
+    border: 1px solid var(--color-accent-ring);
+    border-radius: var(--radius-control);
+  }
+}
