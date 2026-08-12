@@ -1,0 +1,45 @@
+{
+  "name": "@mv/db",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Method Vault database: schema, checked-in SQL migrations, RLS policies and the conformance gate.",
+  "license": "UNLICENSED",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./schema": {
+      "types": "./dist/schema.d.ts",
+      "default": "./dist/schema.js"
+    },
+    "./classification": {
+      "types": "./dist/classification.d.ts",
+      "default": "./dist/classification.js"
+    },
+    "./migrations/*": "./migrations/*",
+    "./conformance/*": "./conformance/*"
+  },
+  "files": [
+    "dist",
+    "migrations",
+    "conformance"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b",
+    "db:migrate": "node scripts/migrate.mjs",
+    "db:migrate:dry-run": "node scripts/migrate.mjs --dry-run",
+    "conformance": "node scripts/conformance.mjs"
+  },
+  "dependencies": {
+    "@mv/contracts": "*",
+    "drizzle-orm": "^0.36.0",
+    "pg": "^8.13.0"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.11.0",
+    "typescript": "^5.6.0"
+  }
+}
