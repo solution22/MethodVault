@@ -1,0 +1,31 @@
+{
+  "kind": "imported-known-answer-test",
+  "algorithm": "Argon2id v1.3 (0x13)",
+  "source": {
+    "document": "RFC 9106",
+    "title": "Argon2 Memory-Hard Function for Password Hashing and Proof-of-Work Applications",
+    "section": "5.3  Argon2id Test Vectors",
+    "url": "https://www.rfc-editor.org/rfc/rfc9106.txt",
+    "retrieved": "2026-08-11",
+    "transcription": "extracted programmatically from the published RFC text, not typed by hand"
+  },
+  "note": "HONEST LIMITATION, READ BEFORE REPORTING COVERAGE. This vector is present and correct but is NOT RUNNABLE against libsodium. RFC 9106 section 5.3 uses p=4 lanes, an 8-byte secret key and 12 bytes of associated data. libsodium's crypto_pwhash() exposes none of those: parallelism is fixed at 1 and there is no secret or associated-data parameter. There is therefore NO published Argon2id known-answer test that the browser KDF path can execute as-is. The gap is closed elsewhere, not here: the plan (docs/11 section 3) provisions @node-rs/argon2 \"for the auth verifier and KATs only\", and the cross-implementation comparison (libsodium output == @node-rs/argon2 output for the ADR-approved parameters) belongs to the tests/vectors workspace owned by QA, because @mv/crypto's dependency closure is capped at five packages. Anyone reporting \"Argon2id KAT passing\" from this package alone is reporting something that did not happen.",
+  "cases": [
+    {
+      "id": "rfc9106-5.3-argon2id",
+      "runnable": false,
+      "unsupportedReason": "libsodium crypto_pwhash cannot express p=4, a secret key, or associated data; no substitute published vector exists for p=1 without secret/AD.",
+      "crossCheckOwner": "tests/vectors (QA) via @node-rs/argon2",
+      "version": 19,
+      "memoryKiB": 32,
+      "iterations": 3,
+      "parallelism": 4,
+      "tagLength": 32,
+      "password": "0101010101010101010101010101010101010101010101010101010101010101",
+      "salt": "02020202020202020202020202020202",
+      "secret": "0303030303030303",
+      "associatedData": "040404040404040404040404",
+      "tag": "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"
+    }
+  ]
+}
