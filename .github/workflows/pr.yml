@@ -1,0 +1,779 @@
+# Method Vault — pull-request lane.
+#
+# The blocking gate set from docs/11-integrated-plan.md §10. Budget: <= 12
+# minutes wall clock. Every job carries a timeout-minutes so the budget is
+# structural rather than aspirational, and jobs run in parallel behind a single
+# install so the critical path is one install plus the slowest gate.
+#
+# ---------------------------------------------------------------------------
+# BLOCK vs WARN
+#
+# Job names are prefixed. `[BLOCK]` jobs must be added to branch protection as
+# required checks. `[WARN]` jobs are advisory and must NOT be required.
+#
+#   [BLOCK]  ownership, static, secrets, unit, db, contract-authz, openapi,
+#            sca, codeql, build-sbom, licences, e2e-smoke, gate-summary
+#   [WARN]   timing-parity, dead-code
+#
+# `timing-parity` is a warning on purpose (plan §330): perfect timing equality
+# between the 404 and 403 paths is not claimed, and a flaky timing gate trains
+# people to ignore red. Query-count and query-shape parity ARE asserted, and
+# those live in the blocking contract-authz job.
+#
+# ---------------------------------------------------------------------------
+# NO SILENT PASSES
+#
+# `npm run x --if-present` returns 0 when the script is missing, which would
+# make this whole lane green from the first commit while running nothing. Every
+# gate therefore goes through scripts/ci/require-script.sh, which fails when a
+# script is absent unless the gate id is explicitly listed in
+# scripts/ci/pending-gates.txt. That file is printed in the run summary and must
+# be empty before a slice can be claimed complete.
+#
+# The final `gate-summary` job runs with `if: always()` and fails when any
+# required job is anything other than `success` — including `skipped` and
+# `cancelled`, which GitHub otherwise treats as satisfying a dependency.
+#
+# ---------------------------------------------------------------------------
+# BEFORE ENABLING BRANCH PROTECTION (Lead)
+#
+#   1. Pin every third-party action to a full commit SHA, not a tag. Tags are
+#      mutable; `uses: foo/bar@v4` is a supply-chain trust decision renewed on
+#      every run. This file uses tags only because the pipeline is being
+#      authored before any of it can be resolved or executed.
+#   2. Add a .github/dependabot.yml entry for `github-actions` so the pins move
+#      under review. (Lead-owned path; not created here.)
+#   3. Gitleaks Action requires GITLEAKS_LICENSE for organisation-owned repos.
+#      Either provision it or switch the step to the pinned binary.
+#   4. Required checks, linear history, signed commits, dismiss stale approvals,
+#      include administrators — plan §360.
+
+name: PR
+
+on:
+  pull_request:
+    branches: [main]
+  merge_group:
+
+concurrency:
+  group: pr-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+# Least privilege at the workflow level; jobs elevate individually.
+permissions: {}
+
+env:
+  NODE_VERSION: '22'
+  # Fail fast rather than retrying into the time budget.
+  NPM_CONFIG_FUND: 'false'
+  NPM_CONFIG_AUDIT: 'false'
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # [BLOCK] Ownership — plan §11/§368. Fails a PR touching files outside its
+  # branch prefix's declared write set.
+  # ---------------------------------------------------------------------------
+  ownership:
+    name: '[BLOCK] ownership'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check branch-prefix ownership
+        run: bash scripts/ci/check-ownership.sh
+
+  # ---------------------------------------------------------------------------
+  # [BLOCK] Setup — the one place the install contract is checked.
+  #
+  #   * Node 22 LTS, pinned. Local dev is on v25 (non-LTS); drift on native and
+  #     WASM crypto is a real defect source (plan §69).
+  #   * `npm ci --ignore-scripts`. Lifecycle scripts are the actual npm attack
+  #     vector, and --ignore-scripts is what replaces pnpm's protections in this
+  #     repo (plan §81). Any package needing a rebuild goes on a vetted
+  #     allowlist rather than turning the flag off.
+  #   * The lockfile must be byte-identical after install. A lockfile mutated by
+  #     install means the committed tree is not what CI graded.
+  #   * `npm audit signatures` verifies registry provenance attestations.
+  # ---------------------------------------------------------------------------
+  setup:
+    name: '[BLOCK] setup'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    permissions:
+      contents: read
+    outputs:
+      installed: ${{ steps.install.outputs.installed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Assert Node version is pinned consistently
+        run: |
+          set -euo pipefail
+          nvmrc="$(tr -d '[:space:]' < .nvmrc)"
+          if [ "$nvmrc" != "${NODE_VERSION}" ]; then
+            echo "::error::.nvmrc says '$nvmrc' but this workflow pins '${NODE_VERSION}'." >&2
+            exit 1
+          fi
+          echo ".nvmrc and the workflow agree on Node ${NODE_VERSION}."
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install (no lifecycle scripts)
+        id: install
+        run: |
+          set -euo pipefail
+          if [ ! -f package-lock.json ]; then
+            echo "::warning title=No lockfile::package-lock.json does not exist. Nothing was installed, and every gate in this run is vacuous."
+            {
+              echo "### :warning: No lockfile"
+              echo
+              echo "\`package-lock.json\` does not exist, so **nothing was installed and no gate in this run executed real code**."
+              echo "Treat this run as evidence of nothing. The lockfile is Lead-owned."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          cp package-lock.json /tmp/package-lock.before.json
+          npm ci --ignore-scripts
+          echo "installed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Lockfile unchanged by install
+        if: steps.install.outputs.installed == 'true'
+        run: |
+          set -euo pipefail
+          if ! diff -q /tmp/package-lock.before.json package-lock.json >/dev/null; then
+            echo "::error title=Lockfile mutated by install::npm ci rewrote package-lock.json." >&2
+            diff -u /tmp/package-lock.before.json package-lock.json | head -n 100 >&2
+            exit 1
+          fi
+          git diff --exit-code -- package-lock.json
+          echo "package-lock.json is byte-identical after install."
+
+      - name: Registry provenance (npm audit signatures)
+        if: steps.install.outputs.installed == 'true'
+        run: npm audit signatures
+
+      - name: Report pending gates
+        run: |
+          set -euo pipefail
+          pending="$(grep -Ev '^\s*(#|$)' scripts/ci/pending-gates.txt || true)"
+          if [ -z "$pending" ]; then
+            echo "### :white_check_mark: No pending gates" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          count="$(printf '%s\n' "$pending" | wc -l | tr -d ' ')"
+          {
+            echo "### :warning: ${count} pending gate(s) — these ran NOTHING"
+            echo
+            echo '```'
+            printf '%s\n' "$pending"
+            echo '```'
+            echo
+            echo "A pending gate is a hole in the evidence chain. \`scripts/ci/pending-gates.txt\` must be empty before any slice is claimed complete."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning title=Pending gates::${count} CI gates have no implementation behind them and reported PENDING."
+
+  # ---------------------------------------------------------------------------
+  # [BLOCK] Static — format, lint, types, module boundaries.
+  #
+  # `boundaries` is the dependency-cruiser half of the three-way enforcement in
+  # plan §105: apps/api may not import @mv/crypto/envelope, and the web apps may
+  # not import @mv/policy/engine or /presets. The other two enforcement points
+  # are the package `exports` map (Lead/Backend) and the build-output bundle
+  # scan in the build-sbom job below.
+  # ---------------------------------------------------------------------------
+  static:
+    name: '[BLOCK] static — format, lint, types, boundaries'
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Install
+        if: needs.setup.outputs.installed == 'true'
+        run: npm ci --ignore-scripts
+      - name: Format check
+        run: bash scripts/ci/require-script.sh format format:check
+      - name: Lint
+        run: bash scripts/ci/require-script.sh lint lint
+      - name: Typecheck
+        run: bash scripts/ci/require-script.sh typecheck typecheck
+      - name: Module boundaries (dependency-cruiser)
+        run: bash scripts/ci/require-script.sh boundaries boundaries
+
+  # ---------------------------------------------------------------------------
+  # [BLOCK] Secrets scanning. Full history: a secret removed in the tip commit
+  # is still a leaked secret.
+  # ---------------------------------------------------------------------------
+  secrets:
+    name: '[BLOCK] secrets — gitleaks'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Organisation-owned repositories require a licence key for this
+          # action. If it is absent, swap this step for the pinned binary rather
+          # than dropping the gate.
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: 'false'
+
+  # ---------------------------------------------------------------------------
+  # [BLOCK] Unit, component and crypto known-answer tests, with the per-area
+  # coverage thresholds from plan §10 (>= 90% crypto and authz, >= 70% else).
+  #
+  # Note on "KAT": the crypto job runs BOTH imported primitive vectors (RFC 9106
+  # Argon2id, RFC 8439/XChaCha, RFC 9180 HPKE, RFC 8032 Ed25519) and frozen
+  # self-generated ENVELOPE REGRESSION vectors. They are different claims and
+  # the suite must label them so (plan §352, R14). Self-generated vectors tested
+  # against the code that generated them prove format stability and nothing
+  # about correctness.
+  # ---------------------------------------------------------------------------
+  unit:
+    name: '[BLOCK] unit + component + crypto KAT + coverage'
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Install
+        if: needs.setup.outputs.installed == 'true'
+        run: npm ci --ignore-scripts
+      - name: Unit and component tests (with coverage)
+        run: bash scripts/ci/require-script.sh unit test:unit:coverage
+      - name: Crypto known-answer and regression vectors
+        run: bash scripts/ci/require-script.sh crypto-kat test:vectors
+      - name: Coverage thresholds
+        run: |
+          set -euo pipefail
+          if [ ! -f coverage/coverage-summary.json ]; then
+            bash scripts/ci/require-script.sh coverage test:unit:coverage
+            exit 0
+          fi
+          node scripts/ci/check-coverage.mjs coverage/coverage-summary.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage
+          path: coverage/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  # [BLOCK] Database — migrations forward from empty, drift, N-1 compatibility,
+  # information_schema conformance, and the two-way classification manifest.
+  #
+  # Postgres 17 as a service container. Locally the same migration set runs
+  # against `embedded-postgres` (no Docker on the team's machines — plan §23).
+  # Both paths must run the IDENTICAL migration set; that is the whole reason
+  # the local path is embedded-postgres rather than a hand-rolled schema.
+  # ---------------------------------------------------------------------------
+  db:
+    name: '[BLOCK] db — migrations, drift, conformance, classification'
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: mv_ci
+          POSTGRES_PASSWORD: mv_ci_not_a_secret
+          POSTGRES_DB: mv_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U mv_ci -d mv_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      # Canary/CI credentials only. Never a real credential (CLAUDE.md §68).
+      MV_TEST_DATABASE_URL: postgres://mv_ci:mv_ci_not_a_secret@127.0.0.1:5432/mv_test
+      MV_TEST_ADMIN_DATABASE_URL: postgres://mv_ci:mv_ci_not_a_secret@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Install
+        if: needs.setup.outputs.installed == 'true'
+        run: npm ci --ignore-scripts
+      - name: Migrate forward from empty
+        run: bash scripts/ci/require-script.sh db-migrate db:migrate
+      - name: Schema drift (migrations vs declared schema)
+        run: bash scripts/ci/require-script.sh db-drift db:drift
+      - name: N-1 migration compatibility
+        run: bash scripts/ci/require-script.sh db-n1-compat db:n1
+      - name: information_schema conformance (org_id, UNIQUE(id, org_id), RLS, FKs, no DEFAULT now() on expiry columns)
+        run: bash scripts/ci/require-script.sh db-conformance conformance
+      - name: Classification manifest — two-way
+        run: bash scripts/ci/require-script.sh classification classification:check
+
+  # ---------------------------------------------------------------------------
+  # [BLOCK] API/contract tests plus the FULL tenant-isolation authorisation
+  # matrix, against real Postgres with no mocked authz (plan §348).
+  #
+  # Every matrix row is asserted at unit AND API level. A resolver that says
+  # "deny" while the endpoint returns data is precisely the false confidence the
+  # risk register warns about, and only the API-level half catches it.
+  # ---------------------------------------------------------------------------
+  contract-authz:
+    name: '[BLOCK] contract + tenant-isolation matrix'
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: mv_ci
+          POSTGRES_PASSWORD: mv_ci_not_a_secret
+          POSTGRES_DB: mv_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U mv_ci -d mv_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      MV_TEST_DATABASE_URL: postgres://mv_ci:mv_ci_not_a_secret@127.0.0.1:5432/mv_test
+      MV_TEST_ADMIN_DATABASE_URL: postgres://mv_ci:mv_ci_not_a_secret@127.0.0.1:5432/postgres
+      # The least-privilege application role. Acceptance criteria 13 and 14
+      # require assertions made AS mv_app: it must hold no write on audit_events
+      # and must see zero cross-org rows. Running those as the owner proves
+      # nothing.
+      MV_TEST_APP_DATABASE_URL: postgres://mv_app:mv_app_not_a_secret@127.0.0.1:5432/mv_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Install
+        if: needs.setup.outputs.installed == 'true'
+        run: npm ci --ignore-scripts
+      - name: Migrate
+        run: bash scripts/ci/require-script.sh db-migrate db:migrate
+      - name: API and contract tests
+        run: bash scripts/ci/require-script.sh contract test:contract
+      - name: Authorisation matrix (unit + API layers)
+        run: bash scripts/ci/require-script.sh authz-matrix test:authz
+      - name: capsMask differential (500 random subject/resource pairs — AC24)
+        run: bash scripts/ci/require-script.sh caps-differential test:caps-differential
+
+  # ---------------------------------------------------------------------------
+  # [BLOCK] OpenAPI — regenerated byte-identically, and no unreviewed breaking
+  # change. AC30.
+  # ---------------------------------------------------------------------------
+  openapi:
+    name: '[BLOCK] openapi — drift + breaking change'
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Install
+        if: needs.setup.outputs.installed == 'true'
+        run: npm ci --ignore-scripts
+      - name: Regenerate OpenAPI and generated types
+        run: bash scripts/ci/require-script.sh openapi-generate openapi:generate
+      - name: Assert the committed spec is byte-identical to the regenerated one
+        run: |
+          set -euo pipefail
+          if ! git diff --quiet; then
+            echo "::error title=OpenAPI drift::The committed spec or generated types differ from the regenerated output." >&2
+            git --no-pager diff --stat >&2
+            git --no-pager diff | head -n 200 >&2
+            exit 1
+          fi
+          echo "Generated artefacts are byte-identical to the committed ones."
+      - name: Breaking-change diff against the base branch
+        run: bash scripts/ci/require-script.sh openapi-diff openapi:diff
+      - name: policy_versions checksum matches the code constants
+        run: bash scripts/ci/require-script.sh policy-checksum policy:checksum
+
+  # ---------------------------------------------------------------------------
+  # [BLOCK] Software composition analysis.
+  #
+  # npm audit at high+ blocks. Moderate and below are reported, not blocked —
+  # a lane that fails on every transitive moderate gets bypassed within a week,
+  # and a bypassed gate is worse than a reported one.
+  # ---------------------------------------------------------------------------
+  sca:
+    name: '[BLOCK] sca — npm audit + OSV'
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Install
+        if: needs.setup.outputs.installed == 'true'
+        run: npm ci --ignore-scripts
+      - name: npm audit (high and critical block)
+        if: needs.setup.outputs.installed == 'true'
+        run: npm audit --audit-level=high
+      - name: npm audit (full report, advisory)
+        if: needs.setup.outputs.installed == 'true'
+        continue-on-error: true
+        run: npm audit --json > npm-audit.json || true
+      - name: OSV-Scanner
+        if: needs.setup.outputs.installed == 'true'
+        uses: google/osv-scanner-action/osv-scanner-action@v1
+        with:
+          scan-args: |-
+            --lockfile=package-lock.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sca-reports
+          path: npm-audit.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  # [BLOCK] CodeQL.
+  # ---------------------------------------------------------------------------
+  codeql:
+    name: '[BLOCK] codeql'
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - uses: github/codeql-action/init@v3
+        with:
+          languages: javascript-typescript
+          queries: security-extended
+      - name: Install
+        if: needs.setup.outputs.installed == 'true'
+        run: npm ci --ignore-scripts
+      - uses: github/codeql-action/analyze@v3
+        with:
+          category: /language:javascript-typescript
+
+  # ---------------------------------------------------------------------------
+  # [BLOCK] Production build, CycloneDX SBOM, and the build-output assertions
+  # that a lint rule alone cannot make (plan §105, §362).
+  #
+  #   * @mv/policy/engine and /presets absent from every client bundle
+  #   * @mv/crypto/envelope absent from the API bundle
+  #   * the injectable Clock seam absent from production bundles (AC23)
+  #   * no Math.random in the crypto path (plan §156 — a build failure)
+  #   * CSP asserted against the PRODUCTION build, not the dev server (AC27).
+  #     Dev CSP is not prod CSP; testing dev is pure false confidence.
+  # ---------------------------------------------------------------------------
+  build-sbom:
+    name: '[BLOCK] build + SBOM + bundle assertions'
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Install
+        if: needs.setup.outputs.installed == 'true'
+        run: npm ci --ignore-scripts
+      - name: Production build
+        run: bash scripts/ci/require-script.sh build build
+      - name: Bundle boundary and clock-seam assertions
+        run: bash scripts/ci/require-script.sh bundle-scan test:bundle-scan
+      - name: CSP + Trusted Types asserted against the production build config
+        run: bash scripts/ci/require-script.sh csp-assert test:csp
+      - name: CycloneDX SBOM
+        if: needs.setup.outputs.installed == 'true'
+        run: |
+          set -euo pipefail
+          npx --yes @cyclonedx/cyclonedx-npm@^2 \
+            --omit dev \
+            --output-format JSON \
+            --output-file sbom.cdx.json \
+            --spec-version 1.5
+          node -e "const s=require('./sbom.cdx.json');console.log('SBOM components:',(s.components||[]).length)"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sbom
+          path: sbom.cdx.json
+          retention-days: 30
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  # [BLOCK] Licence policy. Grades the SBOM, so the licence decision and the
+  # attested component list can never drift apart.
+  # ---------------------------------------------------------------------------
+  licences:
+    name: '[BLOCK] licence allowlist'
+    needs: [setup, build-sbom]
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: sbom
+      - name: Check licences against the allowlist
+        run: |
+          set -euo pipefail
+          if [ ! -f sbom.cdx.json ]; then
+            if grep -Eq '^\s*build(\s|$)' scripts/ci/pending-gates.txt; then
+              echo "::warning title=PENDING GATE::licences — no SBOM because the build gate is pending. Nothing was graded."
+              exit 0
+            fi
+            echo "::error::No SBOM artifact and the build gate is not pending. A licence gate with no input fails." >&2
+            exit 1
+          fi
+          node scripts/ci/check-licences.mjs sbom.cdx.json
+
+  # ---------------------------------------------------------------------------
+  # [BLOCK] E2E smoke.
+  #
+  # The PR lane runs the `secrets-canary` project only, Chromium only. That is
+  # deliberate: the canary project is the one whose artifacts are safe to keep,
+  # and running it here means the leak-scan harness executes on every PR rather
+  # than only nightly. Cross-browser and the realistic-fixture project run
+  # nightly.
+  #
+  # The post-run artifact scan is mandatory and runs with `if: always()` — a
+  # failed E2E run is exactly when artifacts are richest and most likely to
+  # contain something they should not.
+  # ---------------------------------------------------------------------------
+  e2e-smoke:
+    name: '[BLOCK] e2e smoke (canary project, chromium)'
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: mv_ci
+          POSTGRES_PASSWORD: mv_ci_not_a_secret
+          POSTGRES_DB: mv_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U mv_ci -d mv_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      MV_TEST_DATABASE_URL: postgres://mv_ci:mv_ci_not_a_secret@127.0.0.1:5432/mv_test
+      MV_E2E_PROJECT: secrets-canary
+      MV_STAFF_BASE_URL: http://app.localtest.me:4173
+      MV_PORTAL_BASE_URL: http://portal.localtest.me:4174
+      MV_SERVER_LOG_DIR: test-results/server-logs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Install
+        if: needs.setup.outputs.installed == 'true'
+        run: npm ci --ignore-scripts
+      - name: Install Playwright browsers (chromium)
+        if: needs.setup.outputs.installed == 'true'
+        run: npx --yes playwright install --with-deps chromium
+      - name: E2E smoke
+        run: bash scripts/ci/require-script.sh e2e-smoke test:e2e:smoke
+      - name: Mandatory canary artifact scan
+        if: always()
+        run: bash scripts/ci/scan-artifacts.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          # Safe to upload ONLY because the scan above passed and every fixture
+          # in this project is a CANARY-<uuid>. Never upload artifacts from the
+          # secrets-realistic project.
+          name: e2e-canary-artifacts
+          path: |
+            test-results/
+            playwright-report/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  # [WARN] Timing parity between the 404 and 403 paths. Advisory by design
+  # (plan §330). Do not add to required checks.
+  # ---------------------------------------------------------------------------
+  timing-parity:
+    name: '[WARN] timing parity (404 vs 403)'
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Install
+        if: needs.setup.outputs.installed == 'true'
+        run: npm ci --ignore-scripts
+      - name: Timing probe
+        run: bash scripts/ci/require-script.sh timing-parity test:timing
+
+  # ---------------------------------------------------------------------------
+  # [WARN] Dead code and unused dependencies. Advisory; feeds the dependency
+  # budget rather than blocking a PR.
+  # ---------------------------------------------------------------------------
+  dead-code:
+    name: '[WARN] knip — dead code and unused deps'
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Install
+        if: needs.setup.outputs.installed == 'true'
+        run: npm ci --ignore-scripts
+      - name: knip
+        run: bash scripts/ci/require-script.sh knip knip
+
+  # ---------------------------------------------------------------------------
+  # [BLOCK] Gate summary.
+  #
+  # GitHub treats a `skipped` needs-dependency as satisfied, so a job that never
+  # ran can leave a downstream job green. This job runs with `if: always()` and
+  # fails unless every required job reported `success`. It is the single check
+  # branch protection should hang on, alongside the individual ones.
+  # ---------------------------------------------------------------------------
+  gate-summary:
+    name: '[BLOCK] gate summary'
+    if: always()
+    needs:
+      - ownership
+      - setup
+      - static
+      - secrets
+      - unit
+      - db
+      - contract-authz
+      - openapi
+      - sca
+      - codeql
+      - build-sbom
+      - licences
+      - e2e-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require every blocking gate to have succeeded
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          node - <<'EOF'
+          const results = JSON.parse(process.env.RESULTS);
+          const rows = Object.entries(results).map(([job, v]) => [job, v.result]);
+          const bad = rows.filter(([, r]) => r !== 'success');
+
+          const lines = ['### Blocking gates', '', '| gate | result |', '|---|---|'];
+          for (const [job, result] of rows) {
+            const icon = result === 'success' ? ':white_check_mark:' : ':x:';
+            lines.push(`| \`${job}\` | ${icon} ${result} |`);
+          }
+          lines.push('');
+
+          if (bad.length > 0) {
+            lines.push('**FAIL.** A gate that was skipped or cancelled is not a gate that passed.');
+            lines.push('');
+            for (const [job, result] of bad) lines.push(`- \`${job}\`: ${result}`);
+          } else {
+            lines.push('All blocking gates reported success.');
+          }
+          lines.push('');
+          lines.push('> Passing CI is necessary and not sufficient. See `tests/README.md`, "Definition of done": a slice claim needs verbatim command output, the authorisation-matrix IDs covered and deliberately deferred, and a review by an agent that did not author the code.');
+
+          const summary = process.env.GITHUB_STEP_SUMMARY;
+          if (summary) require('node:fs').appendFileSync(summary, lines.join('\n') + '\n');
+          console.log(lines.join('\n'));
+
+          if (bad.length > 0) process.exit(1);
+          EOF
+      - name: Pending gates must be empty for a slice-completion claim
+        run: |
+          set -euo pipefail
+          pending="$(grep -Ev '^\s*(#|$)' scripts/ci/pending-gates.txt || true)"
+          if [ -n "$pending" ]; then
+            count="$(printf '%s\n' "$pending" | wc -l | tr -d ' ')"
+            echo "::warning title=Evidence incomplete::${count} gate(s) reported PENDING. This run cannot support a slice-completion claim."
+          fi

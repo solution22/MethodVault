@@ -1,0 +1,74 @@
+{
+  "$comment": [
+    "Licence policy for Method Vault. Enforced by scripts/ci/check-licences.mjs in the",
+    "blocking PR lane.",
+    "",
+    "This is an allowlist, not a denylist. A licence nobody has classified is a legal",
+    "unknown, and an unknown must block rather than pass — the same rule the rest of",
+    "this pipeline follows.",
+    "",
+    "The product is UNLICENSED proprietary software distributed as a hosted web",
+    "application. Weak-copyleft terms (MPL-2.0, LGPL) are file-level or dynamic-link",
+    "obligations we can meet for a server-side dependency but not for code bundled",
+    "into and minified within a client SPA. They are therefore allowed for runtime",
+    "server dependencies and for build tooling, and denied in the browser bundle.",
+    "Strong copyleft (GPL, AGPL) is denied everywhere: AGPL in particular would attach",
+    "source-disclosure obligations to a network-delivered service, which is exactly",
+    "what we are.",
+    "",
+    "Adding an entry here is a reviewed change to a @qa-owned path. Adding a package",
+    "to `packageExceptions` requires a named reason and a review by the Lead."
+  ],
+  "allowed": [
+    "0BSD",
+    "Apache-2.0",
+    "BlueOak-1.0.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "CC-BY-4.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Python-2.0",
+    "Unlicense",
+    "WTFPL",
+    "Zlib"
+  ],
+  "allowedServerOnly": [
+    "MPL-2.0",
+    "LGPL-3.0-only",
+    "LGPL-3.0-or-later"
+  ],
+  "denied": [
+    "AGPL-1.0-only",
+    "AGPL-1.0-or-later",
+    "AGPL-3.0-only",
+    "AGPL-3.0-or-later",
+    "GPL-2.0-only",
+    "GPL-2.0-or-later",
+    "GPL-3.0-only",
+    "GPL-3.0-or-later",
+    "SSPL-1.0",
+    "BUSL-1.1",
+    "Elastic-2.0",
+    "CC-BY-NC-4.0",
+    "CC-BY-NC-SA-4.0",
+    "UNLICENSED"
+  ],
+  "browserWorkspaces": [
+    "apps/method-web",
+    "apps/portal",
+    "packages/crypto",
+    "packages/contracts"
+  ],
+  "packageExceptions": {
+    "$comment": "package name -> { licence, reason, approvedBy, reviewBy }. Empty by design.",
+    "methodvault": {
+      "licence": "UNLICENSED",
+      "reason": "the product itself; the root private workspace is not a third-party dependency",
+      "approvedBy": "lead",
+      "reviewBy": "never"
+    }
+  }
+}

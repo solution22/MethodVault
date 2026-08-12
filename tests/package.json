@@ -1,0 +1,64 @@
+{
+  "name": "@mv/tests",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "Method Vault test harness — leak scan, fixtures, authorisation matrix, abuse cases, E2E.",
+  "//": [
+    "NOTHING HERE IS INSTALLED.",
+    "",
+    "This file is a DECLARATION of the tooling the QA role needs, not an install",
+    "instruction. Per the Slice 1 working agreement, the QA role does not run",
+    "`npm install`/`npm ci` and does not write the root package.json or the lockfile —",
+    "the Lead owns both, and batches dependency changes to avoid four agents fighting",
+    "over one lockfile.",
+    "",
+    "`tests` is also NOT currently an npm workspace: the root package.json declares",
+    "`packages/*` and `apps/*` only. The Lead must either add `tests` to the workspaces",
+    "array, or hoist these into root devDependencies. Until then this manifest is inert",
+    "and every import in tests/** resolves to nothing.",
+    "",
+    "The scripts below are the names the CI workflows expect. They are listed here so",
+    "the Lead can copy them into the root package.json with the right workspace",
+    "plumbing; scripts/ci/require-script.sh looks them up in the ROOT manifest and",
+    "fails (or reports PENDING, per scripts/ci/pending-gates.txt) when they are absent."
+  ],
+  "devDependencies": {
+    "@playwright/test": "^1.49.0",
+    "vitest": "^2.1.0",
+    "@vitest/coverage-v8": "^2.1.0",
+    "@axe-core/playwright": "^4.10.0",
+    "vitest-axe": "^0.1.0",
+    "fast-check": "^3.23.0",
+    "@fast-check/vitest": "^0.1.0",
+    "pg": "^8.13.0",
+    "@types/pg": "^8.11.0",
+    "embedded-postgres": "^17.0.0",
+    "@stryker-mutator/core": "^8.7.0",
+    "@stryker-mutator/vitest-runner": "^8.7.0",
+    "@cyclonedx/cyclonedx-npm": "^2.0.0",
+    "openapi-diff": "^0.23.0",
+    "knip": "^5.41.0",
+    "dependency-cruiser": "^16.7.0"
+  },
+  "peerDependencies": {
+    "typescript": "^5.7.0"
+  },
+  "scripts": {
+    "//scripts": [
+      "Gate ids in scripts/ci/pending-gates.txt map to these names.",
+      "Each is invoked as `bash scripts/ci/require-script.sh <gate-id> <script-name>`."
+    ],
+    "test:unit": "vitest run --project unit",
+    "test:unit:coverage": "vitest run --coverage",
+    "test:authz": "vitest run tests/authz-matrix",
+    "test:abuse": "vitest run tests/abuse",
+    "test:caps-differential": "vitest run tests/authz-matrix/caps-differential",
+    "test:property": "vitest run --project property",
+    "test:bundle-scan": "node --experimental-strip-types tests/fixtures/clock-seam.build-assertion.ts",
+    "test:e2e": "playwright test --config tests/e2e/playwright.config.ts",
+    "test:e2e:smoke": "playwright test --config tests/e2e/playwright.config.ts --grep @smoke",
+    "test:a11y": "playwright test --config tests/e2e/playwright.config.ts --grep @a11y",
+    "test:leak-scan": "vitest run tests/leak-scan"
+  }
+}

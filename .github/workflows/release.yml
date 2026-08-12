@@ -1,0 +1,506 @@
+# Method Vault — release lane.
+#
+# From docs/11-integrated-plan.md §358: cosign keyless via OIDC, SLSA
+# provenance, SBOM attestation, and production approval by someone other than
+# the PR author.
+#
+# ---------------------------------------------------------------------------
+# WHY THIS LANE MATTERS MORE THAN THE OTHER TWO
+#
+# Plan §115 and §401: the top risk in the register is **malicious code
+# delivery**. Method Vault ships the JavaScript that performs the crypto, so a
+# compromised deployment pipeline defeats zero-knowledge completely, and it is
+# more likely than cold database theft. The residual risk cannot be eliminated
+# in a web application. What this lane buys is the ability to *detect and prove*
+# what was shipped:
+#
+#   * a build whose inputs are pinned and whose output digest is published
+#   * a keyless cosign signature bound to this workflow's OIDC identity, so a
+#     signature can be traced to a specific repository, ref and workflow file
+#     rather than to a key someone could steal
+#   * SLSA build provenance and an SBOM attestation, both attached to the
+#     artefact digest
+#   * two-person approval where the second person is provably not the author
+#   * an immutable record of all of the above
+#
+# None of that stops a compromised runner. All of it makes a compromise
+# evidentiary rather than deniable. Say so in the security statement; do not
+# claim more.
+#
+# ---------------------------------------------------------------------------
+# NO LONG-LIVED CLOUD CREDENTIALS
+#
+# There is no AWS access key anywhere in this repository and there must never
+# be one. All AWS access is GitHub OIDC federation into a role whose trust
+# policy pins `repo:solution22/MethodVault:environment:<env>`. The
+# `assert-no-static-credentials` step below fails the run if a static key ever
+# appears in the environment, because the failure mode this guards against is
+# somebody adding one "temporarily" during an incident.
+#
+# ---------------------------------------------------------------------------
+# BEFORE FIRST USE (Lead / DevSecOps)
+#   1. Pin every third-party action to a full commit SHA.
+#   2. Create the `staging` and `production` GitHub environments with required
+#      reviewers. Production reviewers must be a group that excludes nobody's
+#      only reviewer — see check-release-approval.sh for why the UI setting
+#      alone is not trusted.
+#   3. Create the AWS OIDC provider and the two deploy roles, and set
+#      `vars.AWS_DEPLOY_ROLE_STAGING` / `vars.AWS_DEPLOY_ROLE_PRODUCTION` and
+#      `vars.AWS_REGION` (ap-southeast-2).
+#   4. Enable branch protection so tags can only be cut from `main`.
+
+name: Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Tag or SHA to release'
+        required: true
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  NODE_VERSION: '22'
+  NPM_CONFIG_FUND: 'false'
+  NPM_CONFIG_AUDIT: 'false'
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Build, twice, and prove the two builds agree.
+  #
+  # Plan R14: "build reproducibility" was called out as untestable as written.
+  # The honest options were (a) commit to two builds producing an identical
+  # sha256, or (b) downgrade to lockfile integrity plus SBOM equality. This
+  # takes option (a) and blocks on it, because published artefact hashes are a
+  # named mitigation for the top risk and a hash nobody can independently
+  # reproduce mitigates nothing.
+  #
+  # If determinism proves unattainable, the escape is deliberate and loud:
+  # set the repository variable MV_ALLOW_NONREPRODUCIBLE to a written reason.
+  # The reason is printed in the job summary and attached to the release.
+  # ---------------------------------------------------------------------------
+  build:
+    name: build + digest + SBOM
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.digest.outputs.sha256 }}
+      version: ${{ steps.version.outputs.value }}
+      reproducible: ${{ steps.reproduce.outputs.identical }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref }}
+          persist-credentials: false
+
+      - name: Assert no static cloud credentials are present
+        run: |
+          set -euo pipefail
+          bad=0
+          for var in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN; do
+            if [ -n "${!var:-}" ]; then
+              echo "::error title=Static cloud credential present::\$$var is set in the release environment." >&2
+              bad=1
+            fi
+          done
+          if [ "$bad" = "1" ]; then
+            echo "This pipeline uses GitHub OIDC federation only. Remove the secret." >&2
+            exit 1
+          fi
+          echo "No static AWS credentials in the environment."
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Version
+        id: version
+        run: |
+          set -euo pipefail
+          v="${GITHUB_REF_NAME}"
+          echo "value=${v}" >> "$GITHUB_OUTPUT"
+
+      - name: Install (no lifecycle scripts)
+        run: |
+          set -euo pipefail
+          if [ ! -f package-lock.json ]; then
+            echo "::error title=No lockfile::A release cannot be cut without package-lock.json." >&2
+            exit 1
+          fi
+          cp package-lock.json /tmp/lock.before
+          npm ci --ignore-scripts
+          diff -q /tmp/lock.before package-lock.json
+          npm audit signatures
+
+      # Collect every build output directory into one deterministic tar:
+      # sorted entry order, zeroed mtimes, zeroed ownership. Without those
+      # flags the two passes differ on metadata alone and the comparison
+      # measures tar, not the build.
+      - name: Build (pass 1)
+        env:
+          SOURCE_DATE_EPOCH: '0'
+          TZ: UTC
+          LC_ALL: C
+        run: |
+          set -euo pipefail
+          npm run build
+          mkdir -p /tmp/build-1
+          find apps packages -maxdepth 2 -type d -name dist -not -path '*/node_modules/*' \
+            | sort > /tmp/build-dirs.txt
+          if [ ! -s /tmp/build-dirs.txt ]; then
+            echo "::error title=No build output::npm run build produced no dist directory." >&2
+            exit 1
+          fi
+          cat /tmp/build-dirs.txt
+          tar -cf /tmp/build-1/out.tar --sort=name --mtime='@0' --owner=0 --group=0 \
+            --numeric-owner --files-from /tmp/build-dirs.txt
+
+      - name: Build (pass 2) and compare
+        id: reproduce
+        env:
+          SOURCE_DATE_EPOCH: '0'
+          TZ: UTC
+          LC_ALL: C
+        run: |
+          set -euo pipefail
+          while IFS= read -r d; do rm -rf "$d"; done < /tmp/build-dirs.txt
+          npm run build
+          mkdir -p /tmp/build-2
+          tar -cf /tmp/build-2/out.tar --sort=name --mtime='@0' --owner=0 --group=0 \
+            --numeric-owner --files-from /tmp/build-dirs.txt
+
+          h1="$(sha256sum /tmp/build-1/out.tar | cut -d' ' -f1)"
+          h2="$(sha256sum /tmp/build-2/out.tar | cut -d' ' -f1)"
+          echo "pass 1: $h1"
+          echo "pass 2: $h2"
+
+          if [ "$h1" = "$h2" ]; then
+            echo "identical=true" >> "$GITHUB_OUTPUT"
+            echo "Build is reproducible across two passes on the same runner."
+            exit 0
+          fi
+
+          echo "identical=false" >> "$GITHUB_OUTPUT"
+          reason="${{ vars.MV_ALLOW_NONREPRODUCIBLE }}"
+          if [ -z "$reason" ]; then
+            echo "::error title=Build is not reproducible::Two passes produced different output digests." >&2
+            {
+              echo ''
+              echo 'Published artefact hashes are a named mitigation for the top risk in the'
+              echo 'register (malicious code delivery). A hash that cannot be reproduced'
+              echo 'mitigates nothing, so this blocks.'
+              echo ''
+              echo 'Either fix the nondeterminism, or make the downgrade explicit and written:'
+              echo 'set the repository variable MV_ALLOW_NONREPRODUCIBLE to the reason. It is'
+              echo 'printed in the job summary and must appear in the client-facing security'
+              echo 'statement, because it changes what we can honestly claim.'
+            } >&2
+            exit 1
+          fi
+          echo "::warning title=Reproducibility waived::${reason}"
+          {
+            echo "### :warning: Build reproducibility waived"
+            echo
+            echo "Two build passes produced different digests. The waiver reason on record is:"
+            echo
+            echo "> ${reason}"
+            echo
+            echo "Published artefact hashes therefore attest to *this* build only, and cannot be"
+            echo "independently reproduced. The security statement must not claim reproducible builds."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Artefact digest
+        id: digest
+        run: |
+          set -euo pipefail
+          cp /tmp/build-2/out.tar methodvault-${{ steps.version.outputs.value }}.tar
+          sha="$(sha256sum "methodvault-${{ steps.version.outputs.value }}.tar" | cut -d' ' -f1)"
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          sha256sum "methodvault-${{ steps.version.outputs.value }}.tar" > SHA256SUMS
+          {
+            echo "### Release artefact"
+            echo
+            echo "| field | value |"
+            echo "|---|---|"
+            echo "| version | \`${{ steps.version.outputs.value }}\` |"
+            echo "| sha256 | \`$sha\` |"
+            echo "| reproducible across two passes | ${{ steps.reproduce.outputs.identical }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: CycloneDX SBOM
+        run: |
+          set -euo pipefail
+          npx --yes @cyclonedx/cyclonedx-npm@^2 \
+            --omit dev \
+            --output-format JSON \
+            --output-file sbom.cdx.json \
+            --spec-version 1.5
+          node scripts/ci/check-licences.mjs sbom.cdx.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-artefact
+          path: |
+            methodvault-*.tar
+            SHA256SUMS
+            sbom.cdx.json
+          retention-days: 90
+
+  # ---------------------------------------------------------------------------
+  # Attest: SLSA build provenance, SBOM attestation, and a keyless cosign
+  # signature. All three bind to the artefact digest, and all three use the
+  # workflow's OIDC identity — there is no signing key to steal, rotate or
+  # leave in a secret store.
+  # ---------------------------------------------------------------------------
+  attest:
+    name: attest — SLSA provenance, SBOM, cosign
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write        # attach signatures/attestations to the release
+      id-token: write        # OIDC — the only credential this lane holds
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-artefact
+
+      - name: Verify the digest we are attesting to
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS
+          actual="$(sha256sum methodvault-*.tar | cut -d' ' -f1)"
+          if [ "$actual" != "${{ needs.build.outputs.digest }}" ]; then
+            echo "::error title=Digest mismatch::The artefact does not match the digest produced by the build job." >&2
+            echo "  build job: ${{ needs.build.outputs.digest }}" >&2
+            echo "  here:      $actual" >&2
+            exit 1
+          fi
+          echo "Attesting to sha256:$actual"
+
+      # SLSA build provenance (in-toto), signed with the workflow's OIDC
+      # identity and recorded in the public Rekor transparency log.
+      - name: SLSA build provenance
+        uses: actions/attest-build-provenance@v1
+        with:
+          subject-path: 'methodvault-*.tar'
+
+      - name: SBOM attestation
+        uses: actions/attest-sbom@v1
+        with:
+          subject-path: 'methodvault-*.tar'
+          sbom-path: 'sbom.cdx.json'
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Cosign keyless sign (OIDC, Fulcio short-lived cert, Rekor log)
+        run: |
+          set -euo pipefail
+          for f in methodvault-*.tar sbom.cdx.json SHA256SUMS; do
+            cosign sign-blob --yes \
+              --output-signature "${f}.sig" \
+              --output-certificate "${f}.pem" \
+              "$f"
+          done
+          echo "Signed with the workflow's OIDC identity. There is no private key."
+
+      - name: Self-verify the signatures
+        run: |
+          set -euo pipefail
+          # A signature nobody verifies is a file. Verify here so the identity
+          # binding is asserted in the same run that created it.
+          for f in methodvault-*.tar sbom.cdx.json SHA256SUMS; do
+            cosign verify-blob \
+              --signature "${f}.sig" \
+              --certificate "${f}.pem" \
+              --certificate-identity-regexp "^https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/" \
+              --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+              "$f"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-signatures
+          path: |
+            *.sig
+            *.pem
+          retention-days: 90
+
+      - name: Record what was attested
+        run: |
+          {
+            echo "### Attestations"
+            echo
+            echo "- SLSA build provenance (in-toto), bound to \`sha256:${{ needs.build.outputs.digest }}\`"
+            echo "- CycloneDX SBOM attestation, same subject"
+            echo "- cosign keyless signatures over the artefact, the SBOM and SHA256SUMS"
+            echo
+            echo "Verify independently:"
+            echo
+            echo '```'
+            echo "gh attestation verify methodvault-*.tar --repo ${GITHUB_REPOSITORY}"
+            echo "cosign verify-blob --signature methodvault-*.tar.sig --certificate methodvault-*.tar.pem \\"
+            echo "  --certificate-identity-regexp '^https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/' \\"
+            echo "  --certificate-oidc-issuer https://token.actions.githubusercontent.com methodvault-*.tar"
+            echo '```'
+            echo
+            echo "What this proves: this artefact was produced by this workflow, from this"
+            echo "repository, at this ref. What it does not prove: that the workflow, the runner"
+            echo "or the dependency tree were uncompromised at the time. See ADR 0011."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # Staging. OIDC federation only.
+  # ---------------------------------------------------------------------------
+  deploy-staging:
+    name: deploy staging
+    needs: [build, attest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: staging
+      url: https://app.staging.methodvault.example
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-artefact
+      - name: Assume the staging deploy role via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_STAGING }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: mv-release-${{ github.run_id }}
+      - name: Deploy
+        run: |
+          echo "::warning title=PLACEHOLDER::No staging infrastructure exists yet. Nothing was deployed."
+          {
+            echo "### Staging deploy — NOT IMPLEMENTED"
+            echo
+            echo "No IaC and no environments exist (plan §1). This step is reserved so the"
+            echo "promotion path is visible rather than remembered. It must not report success"
+            echo "as though something shipped."
+            echo
+            echo "When infra lands it must, at minimum:"
+            echo "- deploy by artefact digest \`sha256:${{ needs.build.outputs.digest }}\`, never by tag"
+            echo "- verify the cosign signature and SLSA provenance *at the deploy target*, not only here"
+            echo "- write an immutable release-log entry (plan §115)"
+            echo "- run the smoke suite against the deployed origin pair before promotion"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # Production. Environment approval PLUS an explicit assertion that the
+  # approver is not the author.
+  # ---------------------------------------------------------------------------
+  deploy-production:
+    name: deploy production (two-person)
+    needs: [build, attest, deploy-staging]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: production
+      url: https://app.methodvault.example
+    permissions:
+      contents: read
+      id-token: write
+      actions: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Approver must not be the change author
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/ci/check-release-approval.sh
+
+      - name: Assert no static cloud credentials
+        run: |
+          set -euo pipefail
+          for var in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN; do
+            if [ -n "${!var:-}" ]; then
+              echo "::error::\$$var is set. Production uses OIDC federation only." >&2
+              exit 1
+            fi
+          done
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-artefact
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-signatures
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Verify signature and provenance before promoting
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS
+          cosign verify-blob \
+            --signature methodvault-*.tar.sig \
+            --certificate methodvault-*.tar.pem \
+            --certificate-identity-regexp "^https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            methodvault-*.tar
+          gh attestation verify methodvault-*.tar --repo "${GITHUB_REPOSITORY}"
+
+      - name: Assume the production deploy role via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_PRODUCTION }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: mv-release-prod-${{ github.run_id }}
+
+      - name: Deploy
+        run: |
+          echo "::warning title=PLACEHOLDER::No production infrastructure exists yet. Nothing was deployed."
+          {
+            echo "### Production deploy — NOT IMPLEMENTED"
+            echo
+            echo "Approval separation was asserted and the artefact signature was verified."
+            echo "No deployment occurred: no infrastructure exists."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Immutable release log entry
+        run: |
+          {
+            echo "### Release log"
+            echo
+            echo "| field | value |"
+            echo "|---|---|"
+            echo "| version | \`${{ needs.build.outputs.version }}\` |"
+            echo "| digest | \`sha256:${{ needs.build.outputs.digest }}\` |"
+            echo "| reproducible | ${{ needs.build.outputs.reproducible }} |"
+            echo "| triggered by | @${{ github.actor }} |"
+            echo "| run | ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }} |"
+            echo
+            echo "PLACEHOLDER: this belongs in an append-only, Object-Locked store off this"
+            echo "repository (plan §115). A release log a compromised pipeline can rewrite is"
+            echo "not a release log."
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,53 @@
+# Gates that have no implementation behind them yet.
+#
+# Every line here is a CI gate that currently RUNS NOTHING and reports PENDING
+# instead of failing. Each one is a hole in the evidence chain. The file is
+# @qa-owned (see .github/CODEOWNERS) so a gate can only be silenced by a
+# reviewed change, and every pending gate is printed in the CI job summary of
+# every run.
+#
+# THIS FILE MUST BE EMPTY BEFORE SLICE 1 CAN BE CLAIMED COMPLETE.
+# See tests/README.md, "Definition of done".
+#
+# Format:  <gate-id><whitespace><reason — owning role — target slice>
+#
+# ---------------------------------------------------------------------------
+# State at the QA infrastructure commit (2026-08-11):
+#
+# No application code exists. packages/** and apps/** are empty, the root
+# package.json declares workspace-forwarding scripts only, and no dependency is
+# installed. Every gate below is therefore pending for exactly one reason: the
+# code it would test has not been written. As Backend, Frontend and Security
+# land their Slice 1 work, each removes its own lines here in the same PR that
+# implements the underlying npm script.
+# ---------------------------------------------------------------------------
+
+format          no formatter configured yet — Lead owns root tooling — Slice 1
+lint            no eslint config yet — Lead owns root tooling — Slice 1
+typecheck       no TypeScript project references yet — Lead — Slice 1
+boundaries      dependency-cruiser rules need packages/** to exist — Lead/Security — Slice 1
+unit            no test suites exist yet — all roles — Slice 1
+crypto-kat      packages/crypto does not exist — Security — Slice 1
+coverage        depends on `unit` producing coverage-summary.json — all roles — Slice 1
+db-migrate      packages/db does not exist — Backend — Slice 1
+db-drift        packages/db does not exist — Backend — Slice 1
+db-conformance  information_schema conformance test — Backend — Slice 1
+db-n1-compat    N-1 migration compatibility check — Backend — Slice 1
+classification  two-way classification manifest gate — Security/Backend — Slice 1
+contract        apps/api does not exist — Backend — Slice 1
+authz-matrix    runner exists; every row is `todo` until the resolver and API exist — Backend/QA — Slice 1
+caps-differential  needs GET /access/effective and item list capsMask — Backend — Slice 1
+openapi-generate   Zod-to-OpenAPI emission — Backend — Slice 1
+openapi-diff       needs a committed baseline openapi.json — Backend — Slice 1
+policy-checksum    policy_versions checksum vs code constants — Backend/Security — Slice 1
+build              no buildable workspace yet — all roles — Slice 1
+bundle-scan        prod-bundle boundary assertions — QA, needs a build output — Slice 1
+csp-assert         prod CSP assertion needs the static-host config — Frontend — Slice 1
+e2e-smoke          no app to drive — Frontend/Backend — Slice 1
+e2e-full           no app to drive — Frontend/Backend — Slice 1
+axe-sweep          no screens to scan — Frontend — Slice 1
+property-tests     fast-check suites — Security/Backend — Slice 1
+mutation           Stryker on packages/crypto and the policy engine — Security/Backend — Slice 1
+timing-parity      404-vs-403 parity probe (WARN gate) — Backend/QA — Slice 1
+k6-load            staging does not exist — DevSecOps — Stage 4
+restore-drill      no infrastructure yet — DevSecOps — Stage 4

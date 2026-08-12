@@ -1,0 +1,424 @@
+# Method Vault — nightly lane.
+#
+# The ~45-70 minute non-blocking-on-PR suite from docs/11-integrated-plan.md §10.
+# Nothing here gates a pull request; everything here gates a SLICE. A red
+# nightly must be triaged before a slice is claimed complete — see
+# tests/README.md, "Definition of done".
+#
+# Contents:
+#   * full E2E across Chromium and WebKit, both Playwright projects
+#   * full axe sweep of every screen, locked and unlocked
+#   * fast-check property tests at 10,000 runs, with the seed logged so a
+#     failure is reproducible (an unlogged random seed makes a property failure
+#     a ghost story)
+#   * StrykerJS mutation testing on exactly two targets — packages/crypto and
+#     the policy engine — at an 85% threshold
+#   * k6 load profile against staging (placeholder; staging does not exist)
+#   * weekly restore drill (placeholder; no infrastructure exists)
+#
+# Firefox is deliberately absent. The plan specifies Chromium + WebKit, and
+# Firefox does not implement `indexedDB.databases()`, which the storage sweeper
+# in tests/leak-scan needs in order to enumerate EVERY database rather than the
+# ones a test happened to name. A browser where the sweep cannot be complete
+# would produce a clean result that means nothing.
+
+name: Nightly
+
+on:
+  schedule:
+    # 15:10 UTC = 01:10 AEST / 02:10 AEDT, after the Sydney working day.
+    - cron: '10 15 * * *'
+  workflow_dispatch:
+    inputs:
+      property_runs:
+        description: 'fast-check runs per property'
+        required: false
+        default: '10000'
+      property_seed:
+        description: 'fast-check seed (blank = random, and the chosen seed is logged)'
+        required: false
+        default: ''
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  NODE_VERSION: '22'
+  NPM_CONFIG_FUND: 'false'
+  NPM_CONFIG_AUDIT: 'false'
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Full E2E — both projects, both browsers.
+  #
+  # The matrix crosses (chromium, webkit) x (secrets-realistic, secrets-canary).
+  # Artifact handling differs per project and this is the load-bearing part:
+  #
+  #   secrets-realistic — video, screenshots AND traces are off in the config.
+  #     Nothing is uploaded. If this job fails you re-run it as secrets-canary
+  #     to get artifacts, you do not turn artifacts on here.
+  #   secrets-canary — artifacts fully on, scanned by scripts/ci/scan-artifacts.sh
+  #     before anything is uploaded.
+  # ---------------------------------------------------------------------------
+  e2e:
+    name: e2e ${{ matrix.project }} / ${{ matrix.browser }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, webkit]
+        project: [secrets-realistic, secrets-canary]
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: mv_ci
+          POSTGRES_PASSWORD: mv_ci_not_a_secret
+          POSTGRES_DB: mv_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U mv_ci -d mv_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      MV_TEST_DATABASE_URL: postgres://mv_ci:mv_ci_not_a_secret@127.0.0.1:5432/mv_test
+      MV_E2E_PROJECT: ${{ matrix.project }}
+      MV_E2E_BROWSER: ${{ matrix.browser }}
+      MV_STAFF_BASE_URL: http://app.localtest.me:4173
+      MV_PORTAL_BASE_URL: http://portal.localtest.me:4174
+      MV_SERVER_LOG_DIR: test-results/server-logs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Install
+        run: |
+          set -euo pipefail
+          if [ -f package-lock.json ]; then npm ci --ignore-scripts; else
+            echo "::warning title=No lockfile::Nothing installed; this run is evidence of nothing."
+          fi
+      - name: Install Playwright browsers
+        run: npx --yes playwright install --with-deps ${{ matrix.browser }}
+      - name: Run
+        run: bash scripts/ci/require-script.sh e2e-full test:e2e
+
+      # Runs for both projects. For secrets-realistic it should find no
+      # artifacts at all, and it fails if the directories are missing only when
+      # artifacts were expected — see the script's own guard.
+      - name: Mandatory canary artifact scan
+        if: always() && matrix.project == 'secrets-canary'
+        run: bash scripts/ci/scan-artifacts.sh
+
+      - name: Assert secrets-realistic produced no rich artifacts
+        if: always() && matrix.project == 'secrets-realistic'
+        run: |
+          set -euo pipefail
+          found="$(find test-results playwright-report -type f \
+            \( -name '*.zip' -o -name '*.webm' -o -name '*.png' -o -name 'trace.*' \) 2>/dev/null || true)"
+          if [ -n "$found" ]; then
+            echo "::error title=Realistic-fixture artifacts produced::The secrets-realistic project emitted trace/video/screenshot artifacts." >&2
+            printf '%s\n' "$found" >&2
+            echo >&2
+            echo "This project runs with realistic fixtures. Traces carry DOM snapshots plus" >&2
+            echo "network bodies plus console output. These files must not exist and must not" >&2
+            echo "be uploaded. Fix tests/e2e/playwright.config.ts or whatever overrode it." >&2
+            exit 1
+          fi
+          echo "secrets-realistic produced no trace, video or screenshot artifacts, as required."
+
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.project == 'secrets-canary'
+        with:
+          name: e2e-${{ matrix.project }}-${{ matrix.browser }}
+          path: |
+            test-results/
+            playwright-report/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  # Full accessibility sweep — AC29. Axe covers roughly 30-40% of WCAG 2.2 AA;
+  # the manual keyboard + NVDA/VoiceOver pass by a non-author is a separate,
+  # human merge gate recorded in the slice report, not here.
+  # ---------------------------------------------------------------------------
+  a11y:
+    name: axe sweep (all screens, locked and unlocked)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: mv_ci
+          POSTGRES_PASSWORD: mv_ci_not_a_secret
+          POSTGRES_DB: mv_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U mv_ci -d mv_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      MV_TEST_DATABASE_URL: postgres://mv_ci:mv_ci_not_a_secret@127.0.0.1:5432/mv_test
+      MV_E2E_PROJECT: secrets-canary
+      MV_STAFF_BASE_URL: http://app.localtest.me:4173
+      MV_PORTAL_BASE_URL: http://portal.localtest.me:4174
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Install
+        run: |
+          set -euo pipefail
+          if [ -f package-lock.json ]; then npm ci --ignore-scripts; fi
+      - name: Install Playwright browsers
+        run: npx --yes playwright install --with-deps chromium
+      - name: Axe sweep
+        run: bash scripts/ci/require-script.sh axe-sweep test:a11y
+      - name: Reminder — axe is not conformance
+        if: always()
+        run: |
+          {
+            echo "### Accessibility"
+            echo
+            echo "Automated axe results cover roughly 30-40% of WCAG 2.2 AA."
+            echo "A slice claim additionally requires a manual keyboard pass and an"
+            echo "NVDA + VoiceOver pass, signed by someone who did not author the screens"
+            echo "(plan §318, AC29). Automated green is not an accessibility claim."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: axe-report
+          path: test-results/a11y/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  # Property tests at 10,000 runs with a LOGGED seed.
+  #
+  # The seed matters more than the run count. fast-check picks a random seed per
+  # run; without recording it, a nightly failure at run 7,431 is unreproducible
+  # and gets closed as flaky. The seed is chosen here, passed in, printed, and
+  # written to the job summary.
+  # ---------------------------------------------------------------------------
+  property:
+    name: fast-check (10k runs, logged seed)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Install
+        run: |
+          set -euo pipefail
+          if [ -f package-lock.json ]; then npm ci --ignore-scripts; fi
+      - name: Choose and record the seed
+        id: seed
+        run: |
+          set -euo pipefail
+          seed="${{ github.event.inputs.property_seed }}"
+          if [ -z "$seed" ]; then
+            seed="$(node -e 'console.log(Math.floor(Math.random()*2**31))')"
+          fi
+          runs="${{ github.event.inputs.property_runs }}"
+          runs="${runs:-10000}"
+          echo "seed=$seed" >> "$GITHUB_OUTPUT"
+          echo "runs=$runs" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Property testing"
+            echo
+            echo "| parameter | value |"
+            echo "|---|---|"
+            echo "| seed | \`$seed\` |"
+            echo "| runs per property | $runs |"
+            echo
+            echo "Reproduce locally with:"
+            echo
+            echo '```'
+            echo "MV_FC_SEED=$seed MV_FC_RUNS=$runs npm run test:property"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "fast-check seed=$seed runs=$runs"
+      - name: Run properties
+        env:
+          MV_FC_SEED: ${{ steps.seed.outputs.seed }}
+          MV_FC_RUNS: ${{ steps.seed.outputs.runs }}
+        run: bash scripts/ci/require-script.sh property-tests test:property
+
+  # ---------------------------------------------------------------------------
+  # Mutation testing — exactly two targets, 85% threshold (plan §348).
+  #
+  # Two targets, not "the codebase". Stryker over an entire monorepo is a
+  # multi-hour job nobody reads. The permission resolver and the crypto envelope
+  # module are the two places where a passing test that asserts nothing is
+  # actually dangerous, and they are small enough to mutate exhaustively.
+  # ---------------------------------------------------------------------------
+  mutation:
+    name: stryker (packages/crypto + policy engine, 85%)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [crypto, policy-engine]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Install
+        run: |
+          set -euo pipefail
+          if [ -f package-lock.json ]; then npm ci --ignore-scripts; fi
+      - name: Stryker
+        env:
+          MV_MUTATION_TARGET: ${{ matrix.target }}
+        run: bash scripts/ci/require-script.sh mutation "test:mutation:${{ matrix.target }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stryker-${{ matrix.target }}
+          path: reports/mutation/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  # k6 load profile — PLACEHOLDER.
+  #
+  # There is no staging environment (plan §1: no deployment config, no IaC, no
+  # environments). This job exists so the slot is reserved and visible rather
+  # than remembered, and it reports its own emptiness instead of reporting
+  # success.
+  # ---------------------------------------------------------------------------
+  load:
+    name: k6 load profile (PLACEHOLDER — no staging environment)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Declare the gap
+        run: |
+          {
+            echo "### k6 load profile — NOT IMPLEMENTED"
+            echo
+            echo "No staging environment exists. Nothing was measured."
+            echo
+            echo "When staging lands (Stage 4), the profile must cover at minimum:"
+            echo "- unlock (Argon2id m=64MiB) concurrency — the CPU floor per unlock is a real capacity constraint"
+            echo "- vault index fetch at the documented ceiling (~20k items/vault, plan R10)"
+            echo "- key-envelope read rate under the reveal-class rate limits"
+            echo "- audit write throughput with the hash chain and 15-minute checkpoints in place"
+            echo "- the effective-access resolver at 200-row list sizes (capsMask on every row)"
+            echo
+            echo "Owner: DevSecOps. Tracked in scripts/ci/pending-gates.txt as \`k6-load\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning title=PLACEHOLDER::k6 load profile is not implemented. No staging environment exists."
+
+  # ---------------------------------------------------------------------------
+  # Weekly restore drill — PLACEHOLDER. Sundays only.
+  #
+  # Plan §417 and §229: restore drills must include KMS key survival across
+  # account and region, chain verification, and one end-to-end decrypt. Until
+  # infrastructure exists this job states what it will do and declines to
+  # report success.
+  # ---------------------------------------------------------------------------
+  restore-drill:
+    name: weekly restore drill (PLACEHOLDER — no infrastructure)
+    if: github.event.schedule == '10 15 * * *' && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sunday only
+        id: day
+        run: |
+          set -euo pipefail
+          dow="$(date -u +%u)"
+          echo "dow=$dow" >> "$GITHUB_OUTPUT"
+      - name: Declare the gap
+        if: steps.day.outputs.dow == '7'
+        run: |
+          {
+            echo "### Restore drill — NOT IMPLEMENTED"
+            echo
+            echo "No infrastructure exists. Nothing was restored and nothing was verified."
+            echo
+            echo "The drill, when built, must prove all of the following in one run:"
+            echo "1. PITR restore of the Postgres cluster into a clean account"
+            echo "2. Object-Lock backup retrieval from S3, compliance-mode objects intact"
+            echo "3. **KMS key survival across account and region** — the second-wrap (plan §5.5)"
+            echo "   added two new criticals: permanent loss if the key is destroyed, and an"
+            echo "   availability veto if it is unavailable. A restore that cannot unwrap is a"
+            echo "   failed restore."
+            echo "4. Audit hash-chain verification from genesis, against the signed WORM checkpoints"
+            echo "5. **One end-to-end decrypt** of a real ciphertext item using a recovery envelope."
+            echo "   Steps 1-4 can all pass while the data is unreadable. Only step 5 proves restore."
+            echo "6. Recorded RTO and RPO against the documented targets"
+            echo
+            echo "Owner: DevSecOps. Tracked in scripts/ci/pending-gates.txt as \`restore-drill\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning title=PLACEHOLDER::Restore drill is not implemented. No infrastructure exists."
+
+  # ---------------------------------------------------------------------------
+  # Nightly summary — same anti-silent-pass rule as the PR lane.
+  # ---------------------------------------------------------------------------
+  nightly-summary:
+    name: nightly summary
+    if: always()
+    needs: [e2e, a11y, property, mutation, load, restore-drill]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    steps:
+      - name: Aggregate
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          node - <<'EOF'
+          const results = JSON.parse(process.env.RESULTS);
+          // `load` and `restore-drill` are declared placeholders; they are
+          // permitted to be skipped. Everything else must succeed.
+          const placeholders = new Set(['load', 'restore-drill']);
+          const rows = Object.entries(results).map(([job, v]) => [job, v.result]);
+          const bad = rows.filter(([job, r]) => !placeholders.has(job) && r !== 'success');
+
+          const lines = ['### Nightly', '', '| job | result |', '|---|---|'];
+          for (const [job, result] of rows) {
+            const icon = result === 'success' ? ':white_check_mark:' : (placeholders.has(job) ? ':construction:' : ':x:');
+            lines.push(`| \`${job}\` | ${icon} ${result} |`);
+          }
+          lines.push('');
+          lines.push(bad.length ? '**FAIL.** A nightly job that was skipped or cancelled did not pass.' : 'Nightly suite green (placeholders excluded, and they are evidence of nothing).');
+          const summary = process.env.GITHUB_STEP_SUMMARY;
+          if (summary) require('node:fs').appendFileSync(summary, lines.join('\n') + '\n');
+          console.log(lines.join('\n'));
+          if (bad.length) process.exit(1);
+          EOF
